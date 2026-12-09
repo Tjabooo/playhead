@@ -693,14 +693,14 @@ impl Picker {
         if let Some(p) = self.peers.get_mut(&key) {
             p.outstanding.remove(&(index, b));
         }
-        let nblocks = self.blocks_in(index) as usize;
         let size = self.piece_size(index) as usize;
-        let ip = self.inprog.entry(index).or_insert_with(|| InProgress {
-            blocks: vec![Slot::Free; nblocks],
-            done: 0,
-            data: Vec::new(),
-            contributors: HashSet::new(),
-        });
+        // Only pieces we have asked someone for (a late block of one still counts). Starting a piece for any
+        // block that arrives would let a peer make us hold a whole piece in memory (up to 64 MiB) per 16 KiB
+        // block it sends unasked: every wanted piece of the file, for a few MB of traffic.
+        let Some(ip) = self.inprog.get_mut(&index) else {
+            self.wasted_bytes += data.len() as u64;
+            return out;
+        };
         if ip.data.len() != size {
             ip.data.resize(size, 0);
         }
@@ -774,6 +774,20 @@ mod tests {
 
     fn deliver(p: &mut Picker, r: &Req, now: Instant) -> BlockOutcome {
         p.block_received(r.peer, r.index, r.begin, &vec![0u8; r.length as usize], now)
+    }
+
+    /// A peer can't make us hold a whole piece in memory by sending one block of it that nobody was asked for.
+    #[test]
+    fn blocks_of_pieces_never_asked_for_are_dropped() {
+        let now = Instant::now();
+        let mut p = picker(PickerMode::Deadline);
+        seeder(&mut p, 1, now);
+        for i in 0..32 {
+            let out = p.block_received(1, i, 0, &vec![0u8; BLOCK as usize], now);
+            assert!(!out.useful && out.completed.is_none());
+        }
+        assert_eq!(p.in_progress(), 0, "unrequested blocks started pieces");
+        assert_eq!(p.wasted_bytes, 32 * BLOCK as u64);
     }
 
     #[test]

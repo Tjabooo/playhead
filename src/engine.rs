@@ -17,6 +17,7 @@ use sha1::{Digest, Sha1};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -327,6 +328,11 @@ impl Engine {
         &self.filter
     }
 
+    /// The engine has shut down (its stream was closed): nothing more will be downloaded or updated.
+    pub fn stopped(&self) -> bool {
+        self.ctrl.is_closed()
+    }
+
     pub async fn shutdown(&self) {
         let (tx, rx) = oneshot::channel();
         if self.ctrl.send(Ctrl::Shutdown { reply: tx }).is_ok() {
@@ -358,6 +364,8 @@ struct PeerConn {
     pending_haves: Vec<u32>,
     uploaded: u64,
     md_rejects: u32,
+    /// Answers queued for the peer and not written yet (see `PeerCmd::Reply`).
+    backlog: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// Outgoing connections being set up at once, and how long one may take. A peer that answers does so within
@@ -588,6 +596,7 @@ impl Actor {
         self.next_key += 1;
         let (tx, rx) = mpsc::unbounded_channel();
         let is_incoming = incoming.is_some();
+        let backlog = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         self.peers.insert(
             key,
             PeerConn {
@@ -605,6 +614,7 @@ impl Actor {
                 pending_haves: Vec::new(),
                 uploaded: 0,
                 md_rejects: 0,
+                backlog: backlog.clone(),
             },
         );
         let setup = PeerSetup {
@@ -615,6 +625,7 @@ impl Actor {
             guard: self.guard.clone(),
             events: self.events_tx.clone(),
             limiter: self.limiter.clone(),
+            backlog,
         };
         let guard = self.guard.clone();
         tokio::spawn(async move {
@@ -724,7 +735,11 @@ impl Actor {
                 }
             }
             PeerEvent::MetadataRequest { key, piece } => {
-                let Some(their) = self.peers.get(&key).and_then(|p| p.ut_metadata) else { return };
+                let Some(p) = self.peers.get(&key) else { return };
+                let Some(their) = p.ut_metadata else { return };
+                if p.backlog.load(Relaxed) >= peer::MAX_REPLY_BACKLOG {
+                    return; // it isn't reading what it already asked for
+                }
                 let msg = match &self.meta {
                     Some(m) if (piece as u64) * METADATA_PIECE < m.raw_info.len() as u64 => {
                         let s = piece as usize * METADATA_PIECE as usize;
@@ -733,7 +748,8 @@ impl Actor {
                     }
                     _ => peer::metadata_msg(their, 2, piece, None, &[]),
                 };
-                self.send(key, msg);
+                p.backlog.fetch_add(1, Relaxed);
+                let _ = p.cmd.send(PeerCmd::Reply(msg));
             }
             PeerEvent::Closed { key, reason } => {
                 if let Some(p) = self.peers.get(&key) {
@@ -901,8 +917,8 @@ impl Actor {
             return;
         }
         let Some(p) = self.peers.get(&key) else { return };
-        if p.am_choking {
-            return;
+        if p.am_choking || p.backlog.load(Relaxed) >= peer::MAX_REPLY_BACKLOG {
+            return; // (a full backlog: it isn't reading the blocks it already asked for)
         }
         let Some(pk) = &self.picker else { return };
         // Only what's in our own files (never a piece the other client has: our file has a hole there).
@@ -910,7 +926,8 @@ impl Actor {
             return;
         }
         let Some(st) = self.storage.clone() else { return };
-        let cmd = p.cmd.clone();
+        let (cmd, backlog) = (p.cmd.clone(), p.backlog.clone());
+        backlog.fetch_add(1, Relaxed);
         self.uploaded += length as u64;
         if let Some(p) = self.peers.get_mut(&key) {
             p.uploaded += length as u64;
@@ -919,7 +936,9 @@ impl Actor {
             // Pieces are small enough that re-reading them per request is fine.
             if let Ok(Some(piece)) = st.lock().unwrap().read_piece(index) {
                 let data = piece[begin as usize..(begin + length) as usize].to_vec();
-                let _ = cmd.send(PeerCmd::Send(Message::Piece { index, begin, data }));
+                let _ = cmd.send(PeerCmd::Reply(Message::Piece { index, begin, data }));
+            } else {
+                backlog.fetch_sub(1, Relaxed);
             }
         });
     }
@@ -1385,6 +1404,7 @@ impl Actor {
             "hash_fails": self.hash_fails,
             "peers_connected": self.peers.values().filter(|p| p.ready).count(),
             "peers_known": self.known.len(),
+            "reply_backlog": self.peers.values().map(|p| p.backlog.load(Relaxed)).sum::<usize>(),
             "trackers": self.trackers.iter().map(|t| json!({"url": t.url, "ok": t.started && t.fails == 0, "fails": t.fails})).collect::<Vec<_>>(),
             "files": files,
             "readers": readers,

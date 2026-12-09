@@ -7,6 +7,7 @@ use crate::net::{NetGuard, NetState};
 use crate::wire::{self, Message};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
@@ -34,8 +35,15 @@ pub enum PeerEvent {
 #[derive(Debug)]
 pub enum PeerCmd {
     Send(Message),
+    /// An answer to something the peer asked for (a block, a metadata piece). Counted in the peer's
+    /// `backlog` until it's written, so a peer that asks and never reads can't queue answers without limit.
+    Reply(Message),
     Close,
 }
+
+/// Answers that may wait to be written to one peer (see `PeerCmd::Reply`); requests beyond that are ignored.
+/// 2 KB of requests used to queue 16 KiB each: 1 MB of them from a peer that never read took 600 MB.
+pub const MAX_REPLY_BACKLOG: usize = 256;
 
 pub struct PeerSetup {
     pub key: PeerKey,
@@ -46,6 +54,8 @@ pub struct PeerSetup {
     pub events: mpsc::Sender<PeerEvent>,
     /// Shared download cap (bytes/s) for all of this engine's peers.
     pub limiter: Option<Arc<RateLimiter>>,
+    /// Answers queued for this peer and not written yet (the engine adds, the writer subtracts).
+    pub backlog: Arc<AtomicUsize>,
 }
 
 /// Token bucket shared by an engine's peer connections. Reading slower backs the peers off over TCP.
@@ -81,7 +91,7 @@ pub fn ext_handshake(metadata_size: Option<u64>, listen_port: Option<u16>) -> Me
     let mut d = vec![
         ("m", bencode::dict([("ut_metadata", bencode::int(OUR_UT_METADATA as i64)), ("ut_pex", bencode::int(OUR_UT_PEX as i64))])),
         ("v", bencode::bytes(concat!("playhead ", env!("CARGO_PKG_VERSION")).as_bytes())),
-        ("reqq", bencode::int(500)),
+        ("reqq", bencode::int(250)), // below MAX_REPLY_BACKLOG: a peer that keeps to it never has a request ignored
     ];
     if let Some(s) = metadata_size {
         d.push(("metadata_size", bencode::int(s as i64)));
@@ -165,6 +175,7 @@ async fn session(
     let key = setup.key;
     let events = setup.events.clone();
     let limiter = setup.limiter.clone();
+    let backlog = setup.backlog.clone();
     let reader = async move {
         loop {
             let msg = tokio::time::timeout(Duration::from_secs(180), wire::read_message(&mut rd))
@@ -228,17 +239,26 @@ async fn session(
         keepalive.tick().await;
         loop {
             tokio::select! {
-                cmd = cmds.recv() => match cmd {
-                    Some(PeerCmd::Send(m)) => {
-                        let mut buf = m.encode();
-                        // Coalesce whatever else is queued into one write.
-                        while let Ok(PeerCmd::Send(m)) = cmds.try_recv() {
-                            buf.extend_from_slice(&m.encode());
-                            if buf.len() > 256 * 1024 { break; }
+                cmd = cmds.recv() => {
+                    // Coalesce whatever else is queued into one write.
+                    let (mut buf, mut replies, mut next) = (Vec::new(), 0usize, cmd);
+                    loop {
+                        match next {
+                            Some(PeerCmd::Send(m)) => buf.extend_from_slice(&m.encode()),
+                            Some(PeerCmd::Reply(m)) => {
+                                replies += 1;
+                                buf.extend_from_slice(&m.encode());
+                            }
+                            Some(PeerCmd::Close) | None => return Ok("closed by engine".to_string()),
                         }
-                        wr.write_all(&buf).await?;
+                        if buf.len() > 256 * 1024 { break; }
+                        match cmds.try_recv() {
+                            Ok(c) => next = Some(c),
+                            Err(_) => break,
+                        }
                     }
-                    Some(PeerCmd::Close) | None => return Ok("closed by engine".to_string()),
+                    wr.write_all(&buf).await?;
+                    backlog.fetch_sub(replies, Ordering::Relaxed);
                 },
                 _ = keepalive.tick() => wr.write_all(&Message::KeepAlive.encode()).await?,
                 changed = net.changed() => {

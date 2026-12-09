@@ -121,7 +121,7 @@ pub fn parse_http_response(buf: &[u8]) -> io::Result<(u16, Vec<u8>)> {
         let mut out = Vec::new();
         let mut i = 0;
         loop {
-            let nl = body[i..].windows(2).position(|w| w == b"\r\n").ok_or_else(|| bad("bad chunk"))? + i;
+            let nl = body.get(i..).and_then(|b| b.windows(2).position(|w| w == b"\r\n")).ok_or_else(|| bad("bad chunk"))? + i;
             let size_s = String::from_utf8_lossy(&body[i..nl]);
             let size = usize::from_str_radix(size_s.split(';').next().unwrap_or("").trim(), 16).map_err(|_| bad("bad chunk size"))?;
             if size == 0 {
@@ -310,6 +310,13 @@ mod tests {
         assert_eq!((u.host.as_str(), u.port, u.path.as_str()), ("::1", 8080, "/a?b=1"));
         assert_eq!(parse_url("http://x/announce").unwrap().port, 80);
         assert!(parse_url("udp://x/announce").is_none());
+    }
+
+    /// A chunked reply cut off right after a chunk's data (no CRLF after it) is an error, not a panic.
+    #[test]
+    fn truncated_chunked_body_is_an_error() {
+        assert!(parse_http_response(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc").is_err());
+        assert!(parse_http_response(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r").is_err());
     }
 
     #[test]

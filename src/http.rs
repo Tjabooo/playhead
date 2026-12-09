@@ -267,6 +267,16 @@ async fn check_external(
     if engine.external_paths().is_empty() { None } else { Some(false) }
 }
 
+/// Wait a moment before trying the other client's file again. False = stop: the client hung up or the
+/// stream was closed (nothing would ever end the retries then, and the connection stayed open for good).
+async fn retry_pause(engine: &Engine, rd: &mut tokio::net::tcp::ReadHalf<'_>) -> bool {
+    let mut sink = [0u8; 64];
+    tokio::select! {
+        _ = tokio::time::sleep(Duration::from_millis(250)) => !engine.stopped(),
+        r = rd.read(&mut sink) => !matches!(r, Ok(0) | Err(_)),
+    }
+}
+
 struct ReaderGuard<'a> {
     engine: &'a Engine,
     id: u64,
@@ -368,13 +378,17 @@ async fn stream_file(engine: &Engine, s: &mut TcpStream, req: &Request, index: u
                         continue;
                     }
                     None => {
-                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        if !retry_pause(engine, &mut rd).await {
+                            return Ok(());
+                        }
                         continue;
                     }
                 }
             }
             if !read_external(engine, &mut ext, pos, &mut buf[..n]).await {
-                tokio::time::sleep(Duration::from_millis(250)).await;
+                if !retry_pause(engine, &mut rd).await {
+                    return Ok(());
+                }
                 continue;
             }
         }

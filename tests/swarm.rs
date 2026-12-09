@@ -275,3 +275,35 @@ async fn peers_found_through_pex_are_used() {
     assert_eq!(std::fs::read(dir.path().join("film.mkv")).unwrap(), files[0]);
     engine.shutdown().await;
 }
+
+/// A peer that asks (here for a metadata piece, 40 000 times) and never reads the answers gets a short
+/// queue; the rest of its requests are ignored. Every request used to queue its 16 KiB answer: 600 MB.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_that_never_reads_gets_a_bounded_answer_queue() {
+    // ~900 pieces: an info dict over 16 KiB, so a metadata piece is a full 16 KiB.
+    let (meta, _data, _) = swarm(&[("film.mkv", 16 * 1024 * 900)], 16 * 1024);
+    assert!(meta.raw_info.len() > 16 * 1024);
+    let l = tokio::net::TcpListener::bind(LO).await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let guard = NetGuard::manual(BindSpec::Unbound, "0.0.0.0".parse().unwrap());
+    let engine = Engine::start(Source::Torrent((*meta).clone()), cfg(dir.path(), vec![addr]), guard);
+    let (mut s, _) = l.accept().await.unwrap();
+    let mut hs = [0u8; 68];
+    s.read_exact(&mut hs).await.unwrap();
+    s.write_all(&playhead::wire::handshake_bytes(&meta.info_hash, b"-XX0001-hostilepeer0")).await.unwrap();
+    s.write_all(&playhead::wire::Message::Extended { id: 0, payload: b"d1:md11:ut_metadatai3eee".to_vec() }.encode()).await.unwrap();
+    let req = playhead::peer::metadata_msg(playhead::peer::OUR_UT_METADATA, 0, 0, None, &[]).encode();
+    let flood = req.repeat(1000);
+    for _ in 0..40 {
+        s.write_all(&flood).await.unwrap();
+    }
+    // All 40 000 requests have been read once the engine answers a status call queued behind them.
+    let mut queued = 0;
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        queued = engine.status().await["reply_backlog"].as_u64().unwrap();
+    }
+    let max = playhead::peer::MAX_REPLY_BACKLOG as u64;
+    assert!(queued > 0 && queued <= max, "{queued} answers queued for a peer that never reads (limit {max})");
+}

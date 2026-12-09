@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- A block of a piece nobody was asked for is dropped. Any block used to start its piece in memory (up to
+  64 MiB each), so a peer could fill memory with every wanted piece of the file for a few MB of traffic.
+- Answers to a peer (blocks, metadata pieces) wait in a queue of at most 256; further requests from a peer
+  that isn't reading are ignored. 1 MB of metadata requests from such a peer used to queue 600 MB.
+- Assist mode: a read that waits on the other client's file ends when the viewer hangs up or the stream is
+  closed. It used to retry forever, keeping the connection open and its place in the picker (which also
+  kept the stream from ever idling out).
+- A chunked tracker reply cut off after a chunk no longer panics the announce task.
+
 ## v0.2.5 (2026-11-17)
 
 - Files are sparse on Windows too. NTFS used to reserve a file's full length and, for a piece written

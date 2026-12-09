@@ -136,6 +136,73 @@ async fn assist_mode_reads_the_other_clients_file() {
     assert!(!cache.path().join(hex(&meta.info_hash)).exists(), "cache not cleaned up");
 }
 
+async fn readers(api: SocketAddr, id: &str) -> usize {
+    let (_, body) = call(api, "GET", &format!("/api/streams/{id}"), Some(TOKEN), None).await;
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    v["readers"].as_array().map(|r| r.len()).unwrap_or(0)
+}
+
+/// A read that waits on the other client's file (here: a path that never opens) ends when the viewer hangs
+/// up or the stream is closed, instead of retrying forever with the connection held open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn assist_read_waiting_on_the_other_file_ends_with_the_client_or_the_stream() {
+    // Two files, so film.mkv's first piece also covers a.nfo: such a piece is taken on trust (no hash check).
+    let files = vec![("a.nfo".to_string(), test_data(1000, 5)), ("film.mkv".to_string(), test_data(300_000, 6))];
+    let torrent = build_torrent("pack", &files, PIECE, None);
+    let meta = Metainfo::from_torrent_bytes(&torrent).unwrap();
+    let states = "2".repeat(meta.num_pieces() as usize);
+    let cache = tempfile::tempdir().unwrap();
+    let gone = cache.path().join("not-there").join("film.mkv");
+    let api = daemon(cache.path()).await;
+    let (st, body) = call(
+        api,
+        "POST",
+        "/api/streams",
+        Some(TOKEN),
+        Some(json!({"torrent": b64(&torrent), "file": 1, "assist": true, "external_paths": [gone.to_string_lossy()], "states": states})),
+    )
+    .await;
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body));
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    let (url, id) = (v["url"].as_str().unwrap().to_string(), v["id"].as_str().unwrap().to_string());
+    let get = format!("GET {url} HTTP/1.1\r\nAuthorization: Bearer {TOKEN}\r\n\r\n");
+
+    // The viewer hangs up while the read waits.
+    let mut s = tokio::net::TcpStream::connect(api).await.unwrap();
+    s.write_all(get.as_bytes()).await.unwrap();
+    for _ in 0..100 {
+        if readers(api, &id).await == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(readers(api, &id).await, 1);
+    drop(s);
+    let mut left = 1;
+    for _ in 0..60 {
+        left = readers(api, &id).await;
+        if left == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(left, 0, "the read kept going after its client hung up");
+
+    // The stream is closed while a read waits: the connection ends.
+    let mut s = tokio::net::TcpStream::connect(api).await.unwrap();
+    s.write_all(get.as_bytes()).await.unwrap();
+    for _ in 0..100 {
+        if readers(api, &id).await == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(call(api, "DELETE", &format!("/api/streams/{id}"), Some(TOKEN), None).await.0, 200);
+    let mut buf = Vec::new();
+    let ended = tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut buf)).await;
+    assert!(ended.is_ok(), "the read was still held open after its stream was closed");
+}
+
 /// Stream-only (assist) mode with nothing from the other client: it fetches what's read, not the
 /// whole file.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
